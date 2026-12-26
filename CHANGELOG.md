@@ -5,6 +5,17 @@ All notable changes to smb2 will be documented in this file.
 The format is based on [keep a changelog](https://keepachangelog.com/en/1.1.0/), and we use
 [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Caller-filled upload chunks.** Use `FileWriter::prepare_chunk` to read directly into a WRITE buffer and `WriteChunk::commit` to queue it. Signing and encryption use the same payload allocation.
+
+### Changed
+
+- Request packing reserves transform headroom and the estimated message size together. LZ4 writes the compressed block directly into its wire frame.
+- Authenticated sessions reuse prepared signing and encryption keys across SMB messages.
+
 ## [0.45.2] - 2026-12-23
 
 Fixes for connections that were given up, and requests that failed, although the server was fine: during big uploads on slow links, after sleep, or in the moment the last credit came back. A server that's really gone is still noticed after 30 seconds in most cases. Some cases are left, see the notes below. The CLI gets all of the fixes in 0.9.5.

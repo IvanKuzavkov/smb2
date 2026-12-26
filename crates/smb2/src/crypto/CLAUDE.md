@@ -39,6 +39,14 @@ AAD is the TRANSFORM_HEADER bytes 20..52 (Nonce + OriginalMessageSize + Reserved
 
 The connection packs outbound messages with transform-header space and encrypts the payload in place. On receive it decrypts in place and passes the plaintext onward only after authentication succeeds.
 
+## Prepared session keys
+
+`PreparedSigningKey` keeps the initial HMAC-SHA256 or AES-CMAC state and clones it for each MAC.
+AES-GMAC keeps the keyed AES-128-GCM state and computes a detached tag with an empty plaintext.
+`PreparedCipher` keeps one expanded CCM or GCM state per direction for each negotiated AES key size.
+The connection shares these immutable contexts across frames. The public one-shot functions still
+accept raw keys.
+
 ## Key derivation (SP800-108)
 
 `derive_session_keys(gss_key, dialect, preauth_hash, cipher)` produces three keys (signing, encryption, decryption) using HMAC-SHA256 in counter mode. `gss_key` is the whole key the authentication produced: NTLM's 16-byte `ExportedSessionKey`, or the Kerberos subkey (32 bytes for an AES-256 enctype).
@@ -59,9 +67,10 @@ The connection packs outbound messages with transform-header space and encrypts 
 
 - **GMAC nonce has a role bit**: Client signs with role=0, server with role=1. Verify uses role=1 (server). Same message+key produces different signatures for client vs server.
 - **GMAC nonce also has a CANCEL bit, and forgetting it fails silently**: byte 8 bit 1, set when the message's command is `Command::Cancel` (MS-SMB2 § 3.1.4.1). ❌ Both call sites must pass it from the command, never a hardcoded `false`: an outgoing CANCEL signed without it is refused by a GMAC-negotiating server, and a CANCEL has no success response, so the client sees nothing and believes it cancelled a request the server is still holding. On a QNAP TS-464 that left every cancelled CHANGE_NOTIFY registered and the directory watch stopped delivering events (2026-08-03). The receive side reads the same bit back for the server's rejection response, the one frame that would otherwise say so.
-- **Verification never trusts the `SIGNED` flag, and the tag compare is constant-time**: `inspect_sub_frame` verifies every response on a signed session except interim `STATUS_PENDING` and oplock breaks; an unsigned frame fails on its zero signature. `verify_signature_in_place` restores the received signature bytes before returning, including on failure. Verification compares with `ctutils::CtEq` and refuses with `Error::SignatureInvalid` (`ErrorKind::SignatureInvalid`), `SignatureFailure::Missing` for an all-zero signature field and `Mismatch` otherwise; ❌ never `InvalidData`, which callers read as a malformed reply. ❌ Don't reintroduce `!=` on the tag. See `AGENTS.md` pitfall 29.
+- **Verification never trusts the `SIGNED` flag, and the tag compare is constant-time**: `inspect_sub_frame` verifies every response on a signed session except interim `STATUS_PENDING` and oplock breaks; an unsigned frame fails on its zero signature. `PreparedSigningKey::verify_in_place` restores the received signature bytes before returning, including on failure. Verification compares with `ctutils::CtEq` and refuses with `Error::SignatureInvalid` (`ErrorKind::SignatureInvalid`), `SignatureFailure::Missing` for an all-zero signature field and `Mismatch` otherwise; ❌ never `InvalidData`, which callers read as a malformed reply. ❌ Don't reintroduce `!=` on the tag. See `AGENTS.md` pitfall 29.
 - **Signing and encryption are mutually exclusive on the wire**: When encryption is active, the signature field is zeroed (AEAD provides auth). Never sign AND encrypt.
 - **Nonce counter must not be reused**: `NonceGenerator` panics on u64 overflow (unreachable in practice). Each session gets its own generator.
 - **A compressed response decodes to exactly `OriginalCompressedSegmentSize` bytes, or fails**: `decompress_message` decodes into the space after the uncompressed prefix (one buffer, and the slice keeps back-references off the header) and refuses a stream that comes up short. LZ4 itself only errors on a stream that's too LONG for the buffer, so without the check a short one came back as a truncated message parsed as whole.
+- Outbound frames use `compress_ratio_into` to encode into the final frame's pre-sized buffer. Growing the output in steps made incompressible WRITE attempts slower in `compression_frame_perf`. The original signed buffer stays available when the block does not shrink.
 - **`lz4rip` with its ratio profile (`compress_ratio`), not its default**: SMB compression exists for slow links, where size wins. The default `lz4rip::block::compress` is faster but ~10% bigger than `lz4_flex` (PR #54); `compress_ratio` is smaller than `lz4_flex` and slower to compress at 64 KiB and up. Above a few Gbit compressing at all is slower than sending raw (turning it off on fast links is #55).
 - **HMAC-SHA256 for signing accepts any key length**: Unlike CMAC/GMAC which require exactly 16 bytes. HMAC pads/hashes the key internally.

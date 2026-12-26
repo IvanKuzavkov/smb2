@@ -73,7 +73,7 @@ pub use pipeline::{Op, OpResult, Pipeline};
 pub use resolve::Resolved;
 pub use session::Session;
 pub use shares::list_shares;
-pub use stream::{FileDownload, FileUpload, FileWriter, Progress, WriteCheckpoint};
+pub use stream::{FileDownload, FileUpload, FileWriter, Progress, WriteCheckpoint, WriteChunk};
 pub use streams::{FsAttributes, StreamInfo};
 pub use times::FileTimes;
 pub use tree::{
