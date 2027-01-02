@@ -11,6 +11,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use log::{debug, error, trace};
 use std::collections::VecDeque;
 use std::fmt;
+use std::io::IoSlice;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -376,10 +377,25 @@ impl TransportSend for TcpTransport {
         frame_header[3] = len as u8;
 
         let mut writer = self.writer.lock().await;
-        writer.write_all(&frame_header).await.map_err(Error::Io)?;
-        // `write_all` with a counter in it: every byte the socket takes is a
-        // sign that this side still drains.
+        // Try to write header + data in one syscall
+        let mut header_sent = 0;
         let mut sent = 0;
+        while header_sent < frame_header.len() {
+            let end = len.min(sent + WRITE_CHUNK);
+            let bufs = [
+                IoSlice::new(&frame_header[header_sent..]),
+                IoSlice::new(&data[sent..end]),
+            ];
+            let n = writer.write_vectored(&bufs).await.map_err(Error::Io)?;
+            if n == 0 {
+                return Err(Error::Io(std::io::ErrorKind::WriteZero.into()));
+            }
+            let of_header = n.min(frame_header.len() - header_sent);
+            header_sent += of_header;
+            sent += n - of_header;
+            self.sent.record(n - of_header);
+        }
+        // if there is still data to send, send it
         while sent < len {
             let end = len.min(sent + WRITE_CHUNK);
             let n = writer.write(&data[sent..end]).await.map_err(Error::Io)?;
@@ -566,6 +582,71 @@ mod tests {
     fn frame_header_empty_payload() {
         let framed = frame_message(&[]);
         assert_eq!(framed, vec![0x00, 0x00, 0x00, 0x00]);
+    }
+
+    #[tokio::test]
+    async fn tcp_send_preserves_framing_and_payload_counts_across_writes() {
+        use crate::client::{connection::pack_message, credits::charge_for_payload};
+        use crate::msg::{
+            echo::EchoRequest, flush::FlushRequest, header::Header, write::WriteRequestRef,
+        };
+        use crate::types::{Command, CreditCharge, FileId, MessageId, SessionId, TreeId};
+        use tokio::io::AsyncReadExt;
+
+        let header = |command, message_id, tree_id, charge| {
+            let mut header = Header::new_request(command);
+            header.session_id = SessionId(1);
+            header.message_id = MessageId(message_id);
+            header.tree_id = tree_id;
+            header.credit_charge = CreditCharge(charge);
+            header
+        };
+        let file_id = FileId {
+            persistent: 1,
+            volatile: 2,
+        };
+        let tree_id = Some(TreeId(1));
+        let data: Vec<u8> = (0..crate::UPLOAD_CHUNK_SIZE)
+            .map(|offset| (offset % 251) as u8)
+            .collect();
+        let write_charge = charge_for_payload(data.len() as u64);
+
+        // A small request before the upload, one full WRITE chunk, then FLUSH.
+        let requests = [
+            pack_message(&header(Command::Echo, 10, None, 1), &EchoRequest),
+            pack_message(
+                &header(Command::Write, 11, tree_id, write_charge),
+                &WriteRequestRef::for_file(file_id, 0, &data),
+            ),
+            pack_message(
+                &header(Command::Flush, 11 + u64::from(write_charge), tree_id, 1),
+                &FlushRequest { file_id },
+            ),
+        ];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport =
+            TcpTransport::connect(listener.local_addr().unwrap(), Duration::from_secs(5))
+                .await
+                .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let progress = transport.send_progress().unwrap();
+        let mut total_payload = 0;
+
+        for payload in &requests {
+            let expected = frame_message(payload);
+            let mut received = vec![0; expected.len()];
+            let (send, read) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(transport.send(payload), peer.read_exact(&mut received))
+            })
+            .await
+            .expect("the peer must receive the complete frame");
+            send.unwrap();
+            read.unwrap();
+            assert_eq!(received, expected);
+            total_payload += payload.len() as u64;
+            assert_eq!(progress.snapshot().bytes, total_payload);
+        }
     }
 
     // ── Send progress ───────────────────────────────────────────────

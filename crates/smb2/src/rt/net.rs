@@ -181,6 +181,17 @@ impl WriteHalf {
         }
     }
 
+    /// Write for several buffers in one write.
+    /// Returns how many of them took, counted from the front of the first.
+    pub(crate) async fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        match &mut self.0 {
+            #[cfg(feature = "tokio")]
+            WriteInner::Tokio(half) => half.write_vectored(bufs).await,
+            #[cfg(feature = "smol")]
+            WriteInner::Smol(stream) => stream.write_vectored(bufs).await,
+        }
+    }
+
     /// Write all of `buf`.
     pub(crate) async fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         match &mut self.0 {
